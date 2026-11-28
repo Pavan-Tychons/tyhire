@@ -14,6 +14,7 @@ import tempfile
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Cookie,
     Depends,
     Form,
     Header,
@@ -27,6 +28,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.v1.auth import require_admin, require_hr_auth
+from app.services.auth_session import verify_session_cookie
 from app.core.config import settings
 from app.db.session import SessionLocal, get_db
 from app.models.candidate import AuditLog, Candidate
@@ -51,7 +53,8 @@ from app.schemas.interview import (
     ReviewDecision,
     SentimentSampleOut,
     SessionCreate,
-    SessionOut,
+    HRSessionOut,
+    SessionCompletionOut,
     SignalEventIn,
     SignalEventOut,
     StartSessionResponse,
@@ -152,10 +155,42 @@ def require_interviewer_token(
     return session
 
 
+def require_interviewer_or_hr(
+    session_id: uuid.UUID,
+    x_interviewer_token: str | None = Header(default=None),
+    hr_session: str | None = Cookie(default=None),
+    db: Session = Depends(get_db),
+) -> InterviewSession:
+    """Authorizes the endpoints that BOTH the interviewer (via their token) and HR (via the
+    login cookie) legitimately read — the consolidated report, its PDF, the per-question
+    evaluations, and the live-transcript feed. Accepts EITHER credential and rejects everyone
+    else (a candidate, who holds only the candidate join token, cannot pass). Mirrors the
+    interviewer-token check and require_hr_auth's cookie check; returns the bound session so
+    the handler needn't re-load it."""
+    session = db.get(InterviewSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    # Interviewer-token path (constant-time), identical to require_interviewer_token.
+    if (
+        x_interviewer_token
+        and session.interviewer_join_token
+        and secrets.compare_digest(session.interviewer_join_token, x_interviewer_token)
+    ):
+        return session
+    # HR-cookie path — re-validate the user every request, exactly as require_hr_auth does, so a
+    # deleted/deactivated account's still-valid cookie can't keep reading.
+    identity = verify_session_cookie(hr_session)
+    if identity:
+        user = db.get(User, identity["user_id"])
+        if user and user.is_active:
+            return session
+    raise HTTPException(status_code=401, detail="Not authenticated")
+
+
 # --- HR-facing (require login) ---------------------------------------------------------
 
 
-@router.post("", response_model=SessionOut, dependencies=[Depends(require_hr_auth)])
+@router.post("", response_model=HRSessionOut, dependencies=[Depends(require_hr_auth)])
 def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
     session = InterviewSession(
         candidate_name=payload.candidate_name,
@@ -172,7 +207,7 @@ def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
     return session
 
 
-@router.get("/{session_id}", response_model=SessionOut, dependencies=[Depends(require_hr_auth)])
+@router.get("/{session_id}", response_model=HRSessionOut, dependencies=[Depends(require_hr_auth)])
 def get_session(session_id: uuid.UUID, db: Session = Depends(get_db)):
     session = db.get(InterviewSession, session_id)
     if not session:
@@ -182,7 +217,7 @@ def get_session(session_id: uuid.UUID, db: Session = Depends(get_db)):
 
 @router.get(
     "/by-candidate/{candidate_id}",
-    response_model=list[SessionOut],
+    response_model=list[HRSessionOut],
     dependencies=[Depends(require_hr_auth)],
 )
 def list_sessions_for_candidate(candidate_id: uuid.UUID, db: Session = Depends(get_db)):
@@ -303,7 +338,7 @@ def cleanup_expired_media(db: Session = Depends(get_db)):
 
 
 @router.get(
-    "/review/queue", response_model=list[SessionOut], dependencies=[Depends(require_hr_auth)]
+    "/review/queue", response_model=list[HRSessionOut], dependencies=[Depends(require_hr_auth)]
 )
 def review_queue(db: Session = Depends(get_db)):
     """Surfaces both integrity-score-flagged sessions (set at /complete) and sessions with an
@@ -779,7 +814,7 @@ def live_signals(
     )
 
 
-@router.post("/{session_id}/interviewer-decision", response_model=SessionOut)
+@router.post("/{session_id}/interviewer-decision", response_model=SessionCompletionOut)
 def submit_interviewer_decision(
     payload: InterviewerDecisionRequest,
     session: InterviewSession = Depends(require_interviewer_token),
@@ -1349,7 +1384,7 @@ def _repair_webm_container(relative_path: str) -> None:
                 os.remove(temp_out)
 
 
-@router.post("/{session_id}/complete", response_model=SessionOut)
+@router.post("/{session_id}/complete", response_model=SessionCompletionOut)
 def complete_session(
     background_tasks: BackgroundTasks,
     session: InterviewSession = Depends(require_session_token),
@@ -1367,7 +1402,7 @@ def complete_session(
     return session
 
 
-@router.post("/{session_id}/interviewer-complete", response_model=SessionOut)
+@router.post("/{session_id}/interviewer-complete", response_model=SessionCompletionOut)
 def interviewer_complete_session(
     background_tasks: BackgroundTasks,
     session: InterviewSession = Depends(require_interviewer_token),
@@ -1475,6 +1510,7 @@ def _append_live_transcript_item(
 def push_live_transcript(
     session_id: uuid.UUID,
     payload: LiveTranscriptIn,
+    _session: InterviewSession = Depends(require_interviewer_token),
     db: Session = Depends(get_db),
 ):
     """Buffers live streaming speech utterances in real time for interviewer display."""
@@ -1493,6 +1529,7 @@ def push_live_transcript(
 @router.get("/{session_id}/live-transcripts", response_model=list[LiveTranscriptOut])
 def get_live_transcripts(
     session_id: uuid.UUID,
+    _session: InterviewSession = Depends(require_interviewer_or_hr),
     db: Session = Depends(get_db),
 ):
     """Returns recent live real-time transcript utterances for the interviewer panel."""
@@ -1503,6 +1540,7 @@ def get_live_transcripts(
 @router.get("/{session_id}/consolidated-report")
 def get_consolidated_report(
     session_id: uuid.UUID,
+    _session: InterviewSession = Depends(require_interviewer_or_hr),
     db: Session = Depends(get_db),
 ):
     """Returns the consolidated scorecard and evaluation report."""
@@ -1516,6 +1554,7 @@ def get_consolidated_report(
 def trigger_send_consolidated_report(
     session_id: uuid.UUID,
     payload: SendConsolidatedReportRequest,
+    _session: InterviewSession = Depends(require_interviewer_or_hr),
     db: Session = Depends(get_db),
 ):
     """Dispatches the consolidated scorecard and PDF report to the interviewer."""
@@ -1538,6 +1577,7 @@ def trigger_send_consolidated_report(
 @router.get("/{session_id}/consolidated-report/pdf")
 def download_consolidated_report_pdf(
     session_id: uuid.UUID,
+    _session: InterviewSession = Depends(require_interviewer_or_hr),
     db: Session = Depends(get_db),
 ):
     """Downloads the consolidated interview evaluation PDF."""
@@ -1557,6 +1597,7 @@ def download_consolidated_report_pdf(
 def get_suggested_interview_questions(
     session_id: uuid.UUID,
     refresh: bool = False,
+    session: InterviewSession = Depends(require_interviewer_token),
     db: Session = Depends(get_db),
 ):
     """Generates or returns cached AI-suggested questions tailored to the candidate and job.
@@ -1567,10 +1608,6 @@ def get_suggested_interview_questions(
     sid = str(session_id)
     if not refresh and sid in _session_questions_cache and _session_questions_cache[sid]:
         return _session_questions_cache[sid]
-
-    session = db.get(InterviewSession, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
 
     job = db.get(Job, session.job_id) if session.job_id else None
     candidate = db.get(Candidate, session.candidate_id) if session.candidate_id else None
@@ -1598,13 +1635,10 @@ def get_suggested_interview_questions(
 def evaluate_candidate_live_answer(
     session_id: uuid.UUID,
     payload: EvaluateLiveAnswerRequest,
+    session: InterviewSession = Depends(require_interviewer_token),
     db: Session = Depends(get_db),
 ):
     """Evaluates candidate spoken answer against the active question in real time."""
-    session = db.get(InterviewSession, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-
     job = db.get(Job, session.job_id) if session.job_id else None
     job_context = f"{job.title} ({', '.join(job.required_skills)})" if job else "Technical Role"
 
@@ -1621,13 +1655,10 @@ def evaluate_candidate_live_answer(
 def rate_question_answer(
     session_id: uuid.UUID,
     payload: RateQuestionAnswerRequest,
+    session: InterviewSession = Depends(require_interviewer_token),
     db: Session = Depends(get_db),
 ):
     """Stores the interviewer's then-and-there rating and accuracy assessment for an individual question."""
-    session = db.get(InterviewSession, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-
     existing_evals = list(session.qa_evaluations or [])
     # Check if this question was already rated, update or append
     updated = False
@@ -1659,10 +1690,8 @@ def rate_question_answer(
 @router.get("/{session_id}/qa-evaluations")
 def get_qa_evaluations(
     session_id: uuid.UUID,
+    session: InterviewSession = Depends(require_interviewer_or_hr),
     db: Session = Depends(get_db),
 ):
-    """Returns recorded question evaluations and accuracy scores."""
-    session = db.get(InterviewSession, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    """Returns recorded question evaluations and accuracy scores (interviewer or HR)."""
     return session.qa_evaluations or []

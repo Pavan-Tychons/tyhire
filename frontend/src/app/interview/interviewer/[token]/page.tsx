@@ -313,7 +313,8 @@ export default function InterviewerCapturePage() {
       if (refresh) setRefreshingQuestions(true);
       try {
         const questions = await getJson<SuggestedQuestion[]>(
-          `/interviews/${session.id}/suggested-questions${refresh ? "?refresh=true" : ""}`
+          `/interviews/${session.id}/suggested-questions${refresh ? "?refresh=true" : ""}`,
+          { "X-Interviewer-Token": session.interviewer_join_token ?? "" }
         );
         if (questions && questions.length > 0) {
           setSuggestedQuestions(questions);
@@ -334,7 +335,9 @@ export default function InterviewerCapturePage() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadSuggestedQuestions();
 
-    getJson<RatedQuestion[]>(`/interviews/${session.id}/qa-evaluations`)
+    getJson<RatedQuestion[]>(`/interviews/${session.id}/qa-evaluations`, {
+      "X-Interviewer-Token": session.interviewer_join_token ?? "",
+    })
       .then((evals) => {
         if (evals) setRatedQuestions(evals);
       })
@@ -397,7 +400,9 @@ export default function InterviewerCapturePage() {
   useEffect(() => {
     if (!session || callEnded || !realtimeFellBack) return;
     const poll = () =>
-      getJson<LiveTranscriptItem[]>(`/interviews/${session.id}/live-transcripts`)
+      getJson<LiveTranscriptItem[]>(`/interviews/${session.id}/live-transcripts`, {
+        "X-Interviewer-Token": session.interviewer_join_token ?? "",
+      })
         .then((items) => {
           if (items && items.length > 0) {
             setMergedLiveTranscripts(items);
@@ -449,7 +454,8 @@ export default function InterviewerCapturePage() {
               expected_concepts: activeQuestion.expected_concepts,
               candidate_transcript: candidateSpeech,
             }
-          : { candidate_transcript: candidateSpeech }
+          : { candidate_transcript: candidateSpeech },
+        { "X-Interviewer-Token": session.interviewer_join_token ?? "" }
       );
       setActiveEvaluation(evalResult);
     } catch {
@@ -504,7 +510,7 @@ export default function InterviewerCapturePage() {
         accuracy_score: accuracy,
         concepts_covered: activeEvaluation?.concepts_covered ?? [],
         concepts_missing: activeEvaluation?.concepts_missing ?? [],
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       if (res.qa_evaluations) setRatedQuestions(res.qa_evaluations);
     } catch {}
   }
@@ -518,7 +524,7 @@ export default function InterviewerCapturePage() {
         speaker,
         text,
         offset_ms: Date.now() - callStartTime,
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       if (speaker === "candidate" && activeQuestion) {
         runAnswerEvaluation(text);
       }
@@ -528,13 +534,40 @@ export default function InterviewerCapturePage() {
   const loadConsolidatedReport = useCallback(async () => {
     if (!session) return;
     try {
-      const data = await getJson<Record<string, unknown>>(`/interviews/${session.id}/consolidated-report`);
+      const data = await getJson<Record<string, unknown>>(`/interviews/${session.id}/consolidated-report`, {
+        "X-Interviewer-Token": session.interviewer_join_token ?? "",
+      });
       setConsolidatedReport(data);
       setShowScorecard(true);
     } catch {
       setShowScorecard(true);
     }
   }, [session]);
+
+  // The PDF endpoint is now interviewer/HR-authed, so it can't be a plain <a href> link (that
+  // navigation wouldn't carry the interviewer token). Fetch it with the token header and hand the
+  // browser a blob to save instead.
+  async function downloadReportPdf() {
+    if (!session) return;
+    try {
+      const res = await fetch(`${BASE_URL}/interviews/${session.id}/consolidated-report/pdf`, {
+        credentials: "include",
+        headers: { "X-Interviewer-Token": session.interviewer_join_token ?? "" },
+      });
+      if (!res.ok) throw new Error("download failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `evaluation_${session.id}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast({ variant: "error", message: "Failed to download the report PDF." });
+    }
+  }
 
   // While the scorecard is open and post-interview scoring is still running ("pending"), re-fetch
   // the report every few seconds so the "⏳ AI scoring…" indicator resolves to the real auto score
@@ -546,6 +579,7 @@ export default function InterviewerCapturePage() {
       try {
         const data = await getJson<Record<string, unknown>>(
           `/interviews/${session.id}/consolidated-report`,
+          { "X-Interviewer-Token": session.interviewer_join_token ?? "" },
         );
         setConsolidatedReport(data); // does NOT reopen the modal if the user closed it
       } catch {
@@ -755,7 +789,7 @@ export default function InterviewerCapturePage() {
     try {
       await postJson(`/interviews/${session.id}/send-report`, {
         recipient_email: recipient,
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       setEmailSent(true);
       toast({ variant: "success", message: `Report dispatched to ${recipient}.` });
     } catch (err) {
@@ -1846,14 +1880,13 @@ export default function InterviewerCapturePage() {
 
             {/* Action Bar */}
             <div className="flex items-center justify-between pt-2 gap-2">
-              <a
-                href={`${BASE_URL}/interviews/${session.id}/consolidated-report/pdf`}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={downloadReportPdf}
                 className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold text-xs rounded-lg border border-zinc-200 flex items-center gap-1.5 shadow-2xs"
               >
                 📄 Download PDF Evaluation Report
-              </a>
+              </button>
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setShowScorecard(false)}

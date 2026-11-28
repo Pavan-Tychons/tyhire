@@ -396,6 +396,39 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-28 — API security: role-specific response schemas + authorize interviewer endpoints; request validation
+- **What (Phase 1 — security):** (1) Split the over-exposing `SessionOut` — it carried BOTH role
+  tokens, `video_room_token`, all transcripts, recording paths, `candidate_ip` and every analysis
+  field, yet was returned by the candidate `/complete` and interviewer `/interviewer-decision` /
+  `/interviewer-complete` endpoints. Renamed it `HRSessionOut` (kept a `SessionOut` alias) for the
+  cookie-authed HR endpoints only; the three token-authed mutating endpoints now return a new minimal
+  `SessionCompletionOut` (`id`, `status`, `transcript_status`). (2) Added authorization to 9 endpoints
+  that previously loaded the session by its (non-secret) UUID with no check — anyone could trigger
+  OpenAI calls, overwrite interviewer ratings, or read evaluations/reports. `suggested-questions`,
+  `evaluate-live-answer`, `rate-question-answer`, `live-transcript` → `require_interviewer_token`;
+  `qa-evaluations`, `consolidated-report`, `consolidated-report/pdf`, `send-report`,
+  `live-transcripts` → a new `require_interviewer_or_hr` dependency (accepts the interviewer token OR
+  the HR login cookie; blocks candidates). Authorization runs BEFORE any OpenAI call.
+- **What (Phase 2 — validation):** `RateQuestionAnswerRequest.rating` → `Literal` of the three allowed
+  values; `accuracy_score` bounded 0–100; length caps on ids/text/notes; `EvaluateLiveAnswerRequest`
+  caps transcript at 20k chars (free-form mode preserved); `SignalEventIn.session_offset_ms` `ge=0`
+  and `meta` size-bounded; all mutable `= []` / `= {}` defaults → `default_factory`.
+- **Why:** closes unauthenticated OpenAI-cost/prompt sinks, an unauthenticated interviewer-rating
+  write, and token/PII/evaluation disclosure to the wrong role; validation rejects malformed or
+  oversized payloads. Scope was deliberately Phases 1–2; question persistence (3) and scorer
+  unification (4) are deferred follow-ups.
+- **Files:** `backend/app/schemas/interview.py`, `backend/app/api/v1/interviews.py` (new
+  `require_interviewer_or_hr`, `Cookie`/`verify_session_cookie` imports), frontend
+  `interview/interviewer/[token]/page.tsx` (send `X-Interviewer-Token` on the 9 calls; PDF download
+  converted from `<a href>` to a token-aware blob fetch), `backend/tests/` (new
+  `test_interview_security.py`, `test_interview_validation.py`, `make_interview_session` factory).
+- **Verification:** `pytest tests/ -q` → **42 passed** (27 new: auth 401/403 without token and 200
+  with; candidate token cannot reach interviewer/HR endpoints; OpenAI never called on an unauthorized
+  request; `/interviewer-decision` response carries no tokens/transcript/IP; validation 422s). Module
+  imports clean; frontend compiles clean and the interviewer page renders with no console errors.
+  Done on branch `feat/api-security-validation` (PR into beta). Live end-to-end interview UI check
+  left to manual QA.
+
 ### 2026-11-28 — Scoring: flush the Interview Score before the slow affect analysis (faster "Scoring…" resolve)
 - **What:** In `_process_recordings_and_save`, the Interview Score (`interview_ai_evaluation` +
   `transcript_status`) is set right after scoring, but the task's only `db.commit()` was at the very

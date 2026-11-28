@@ -35,6 +35,7 @@ from app.core.config import settings  # noqa: E402
 from app.db.session import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.candidate import Bucket, Candidate  # noqa: E402
+from app.models.interview import InterviewSession, SessionStatus  # noqa: E402
 from app.models.job import Job  # noqa: E402
 from app.models.user import User  # noqa: E402
 
@@ -180,3 +181,24 @@ def make_candidate(
     db_session.commit()
     db_session.refresh(cand)
     return cand
+
+
+def make_interview_session(db_session, status=SessionStatus.in_progress, **kwargs) -> InterviewSession:
+    """A persisted interview session with both role tokens — the fixture interview auth and
+    response-schema tests build on. Sensitive fields (candidate_ip, transcript) are populated so a
+    schema-leak test can prove they don't reach a candidate/interviewer response."""
+    session = InterviewSession(
+        candidate_name=kwargs.pop("candidate_name", "Test Candidate"),
+        join_token=kwargs.pop("join_token", uuid.uuid4().hex),
+        interviewer_join_token=kwargs.pop("interviewer_join_token", uuid.uuid4().hex),
+        video_room_token=kwargs.pop("video_room_token", uuid.uuid4().hex),
+        status=status,
+        integrity_needs_review=kwargs.pop("integrity_needs_review", False),
+        candidate_ip=kwargs.pop("candidate_ip", "203.0.113.5"),
+        transcript=kwargs.pop("transcript", "secret transcript text"),
+        **kwargs,
+    )
+    db_session.add(session)
+    db_session.commit()
+    db_session.refresh(session)
+    return session
